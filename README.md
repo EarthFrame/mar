@@ -77,17 +77,37 @@ brew install mar
 
 ```bash
 ## Linux x86_64
-wget https://github.com/EarthFrame/mar/releases/download/v0.3.0/mar-linux-x86_64
+wget https://github.com/EarthFrame/mar/releases/download/v0.3.1/mar-linux-x86_64
 chmod +x mar-linux-x86_64
 sudo mv mar-linux-x86_64 /usr/local/bin/mar
 
+## Linux ARM64 (aarch64 / AWS Graviton / Raspberry Pi)
+wget https://github.com/EarthFrame/mar/releases/download/v0.3.1/mar-linux-arm64
+chmod +x mar-linux-arm64
+sudo mv mar-linux-arm64 /usr/local/bin/mar
+
 ## macOS Apple Silicon
-wget https://github.com/EarthFrame/mar/releases/download/v0.3.0/mar-macos-arm64
+wget https://github.com/EarthFrame/mar/releases/download/v0.3.1/mar-macos-arm64
 chmod +x mar-macos-arm64
 sudo mv mar-macos-arm64 /usr/local/bin/mar
 
 ## Verify installation
 mar version
+```
+
+##### Docker Container (Multi-Arch: AMD64 & ARM64)
+
+Official multi-architecture container images supporting both `linux/amd64` and `linux/arm64` (Apple Silicon, AWS Graviton) are published to Docker Hub on every release and on nightly midnight UTC builds:
+
+```bash
+# Pull and run directly (Docker automatically pulls the native architecture for your machine)
+docker run --rm -v "$(pwd):/data" earthframe/mar:latest --help
+
+# Run the latest nightly build
+docker run --rm -v "$(pwd):/data" earthframe/mar:nightly --help
+
+# Extract the static mar binary for your architecture to the host system
+docker run --rm --entrypoint cat earthframe/mar:latest /usr/local/bin/mar > ./mar && chmod +x ./mar
 ```
 
 #### Python Package (`pymar`)

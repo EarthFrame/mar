@@ -1,11 +1,14 @@
 name: CI/CD
 
 # Triggers:
+#   - schedule: midnight UTC every night (nightly Docker builds)
 #   - push to main and version tags (always run)
 #   - pull_request to main (always run)
 #   - workflow_dispatch (manual, with optional SHA for testing a specific commit)
 #   - workflow_call (called by trigger.yml for PR comment gating — Phase 3)
 on:
+  schedule:
+    - cron: '0 0 * * *'
   push:
     branches: [main]
     tags: ['v*']
@@ -33,11 +36,12 @@ concurrency:
 # =============================================================================
 # Job graph
 #
-#   test (matrix: 22.04 / 24.04 / macOS) ──► dist (Linux x86_64, Linux ARM64, macOS ARM64) ──► integration-test ──► release
+#   test (matrix: 22.04 / 24.04 / macOS) ──► dist (Linux x86_64, Linux ARM64, macOS ARM64) ──► integration-test ──► docker (releases & nightlies) ──► release (releases only)
 #
 # A compile failure on any test matrix entry (fail-fast: true) cancels the
 # other matrix entries immediately. dist, integration-test, and release only
-# run if all preceding jobs pass. release only runs on v* tag pushes.
+# run if all preceding jobs pass. docker runs on v* tags & nightly schedule.
+# release only runs on v* tag pushes.
 # =============================================================================
 
 jobs:
@@ -324,12 +328,101 @@ jobs:
             ./tests/integration_test.sh
 
   # ---------------------------------------------------------------------------
+  # Docker — build multi-architecture container images (AMD64 & ARM64)
+  #
+  # Builds and pushes multi-arch images (linux/amd64 + linux/arm64) to Docker Hub.
+  # Triggered only on release tags (v*) and midnight UTC nightly builds.
+  # Uses pre-compiled static binaries from dist for fast packaging in ~30s.
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Build & Push Docker Images (AMD64 & ARM64)
+    needs: [dist, integration-test]
+    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'schedule')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          ref: ${{ inputs.sha || github.sha }}
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: mar-binaries-*
+          merge-multiple: true
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare distribution binaries
+        run: |
+          ls -la dist/
+          chmod +x dist/mar-* 2>/dev/null || true
+
+      - name: Determine Docker Tags
+        id: tags
+        run: |
+          DOCKER_IMAGE="earthframe/mar"
+          TAGS=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            DATE_TAG=$(date -u +%Y%m%d)
+            TAGS="-t ${DOCKER_IMAGE}:nightly -t ${DOCKER_IMAGE}:nightly-${DATE_TAG}"
+          else
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF" ]; then
+              VERSION=$(cat VERSION 2>/dev/null || echo "0.3.1")
+            fi
+            TAGS="-t ${DOCKER_IMAGE}:${VERSION} -t ${DOCKER_IMAGE}:latest -t ${DOCKER_IMAGE}:${VERSION}-amd64 -t ${DOCKER_IMAGE}:${VERSION}-arm64"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          VERSION_ARG=$(cat VERSION 2>/dev/null || echo "0.3.1")
+          echo "version=${VERSION_ARG}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ env.DOCKERHUB_TOKEN }}
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || secrets.DOCKER_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN || secrets.DOCKER_PASSWORD }}
+
+      - name: Warn if Docker Hub credentials missing
+        if: env.DOCKERHUB_USERNAME == '' || env.DOCKERHUB_TOKEN == ''
+        run: echo "::warning::Docker Hub credentials (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN) not configured; skipping Docker Hub push."
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || secrets.DOCKER_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN || secrets.DOCKER_PASSWORD }}
+
+      - name: Build & Push Multi-Arch Docker Image (Docker Hub)
+        if: env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != ''
+        run: |
+          echo "Building & pushing multi-arch image with tags: ${{ steps.tags.outputs.tags }}"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --target prebuilt \
+            --build-arg VERSION="${{ steps.tags.outputs.version }}" \
+            -f docker/Dockerfile \
+            ${{ steps.tags.outputs.tags }} \
+            --push \
+            .
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || secrets.DOCKER_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN || secrets.DOCKER_PASSWORD }}
+
+  # ---------------------------------------------------------------------------
   # Release — creates a GitHub Release and attaches distribution binaries
   # Only runs on v* tag pushes. Both dist and integration-test must pass.
   # ---------------------------------------------------------------------------
   release:
     name: Create Release
-    needs: [integration-test, dist]
+    needs: [integration-test, dist, docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

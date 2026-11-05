@@ -930,16 +930,16 @@ else
 endif
 
 docker-build:
-	@echo "Building Docker image for $(DOCKER_PLATFORM) ($(DOCKER_IMAGE) and $(DOCKER_IMAGE_LATEST))..."
-	@docker build --platform $(DOCKER_PLATFORM) --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE) -t $(DOCKER_IMAGE_LATEST) --load .
+	@echo "Building Docker image for $(DOCKER_PLATFORM) using $(DOCKER_FILE)..."
+	@docker build --platform $(DOCKER_PLATFORM) --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE) -t $(DOCKER_IMAGE_LATEST) .
 
 docker-build-amd64:
-	@echo "Building x86_64 (linux/amd64) Docker image ($(DOCKER_IMAGE)-amd64 and $(DOCKER_IMAGE_LATEST)-amd64)..."
-	@docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE)-amd64 -t $(DOCKER_IMAGE_LATEST)-amd64 --load .
+	@echo "Building x86_64 (linux/amd64) Docker image using $(DOCKER_FILE)..."
+	@docker build --platform linux/amd64 --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE)-amd64 -t $(DOCKER_IMAGE_LATEST)-amd64 .
 
 docker-build-arm64:
-	@echo "Building ARM64 (linux/arm64) Docker image ($(DOCKER_IMAGE)-arm64 and $(DOCKER_IMAGE_LATEST)-arm64)..."
-	@docker build --platform linux/arm64 --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE)-arm64 -t $(DOCKER_IMAGE_LATEST)-arm64 --load .
+	@echo "Building ARM64 (linux/arm64) Docker image using $(DOCKER_FILE)..."
+	@docker build --platform linux/arm64 --build-arg VERSION=$(VERSION) -f $(DOCKER_FILE) -t $(DOCKER_IMAGE)-arm64 -t $(DOCKER_IMAGE_LATEST)-arm64 .
 
 docker-build-multiarch:
 	@echo "Building multi-architecture (linux/amd64, linux/arm64) Docker image ($(DOCKER_IMAGE) and $(DOCKER_IMAGE_LATEST))..."
@@ -992,7 +992,7 @@ help:
 	@echo "  make brew-formula - Generate Homebrew formula (mar.rb)"
 	@echo ""
 	@echo "Docker:"
-	@echo "  make docker-build            - Build Docker image (earthframe/mar:<version> and earthframe/mar:latest)"
+	@echo "  make docker-build            - Build Docker image for host arch (auto-detects amd64 or arm64)"
 	@echo "  make docker-build-amd64      - Build Docker image for x86_64 (linux/amd64)"
 	@echo "  make docker-build-arm64      - Build Docker image for ARM64 (linux/arm64, Apple Silicon / Linux ARM)"
 	@echo "  make docker-build-multiarch  - Build multi-arch image (linux/amd64 + linux/arm64) using buildx"
