@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mar/checksum.hpp"
 #include "mar/compression.hpp"
 #include "mar/enums.hpp"
 #include "mar/file_handle.hpp"
@@ -7,6 +8,7 @@
 #include "mar/sections.hpp"
 #include "mar/types.hpp"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -36,6 +38,9 @@ public:
 
     // Get fixed header
     [[nodiscard]] const FixedHeader& header() const noexcept { return header_; }
+
+    // Get header CRC32C match kind (std::nullopt if header_crc32c == 0)
+    [[nodiscard]] std::optional<Crc32cMatch> header_crc32c_match() const noexcept { return header_crc32c_match_; }
 
     /**
      * Apply OS read hints for sequential archive access.
@@ -181,6 +186,15 @@ private:
 
     // Unique token to disambiguate thread-local block cache reuse.
     u64 cache_token_ = 0;
+
+    // Archive path and legacy CRC32C warning state
+    std::string path_;
+    std::optional<Crc32cMatch> header_crc32c_match_;
+    std::shared_ptr<std::atomic<bool>> warned_legacy_crc_;
+
+    void warn_legacy_crc_once() const;
+    std::optional<Crc32cMatch> verify_block_checksum(const u8* payload, size_t len, ChecksumType type,
+                                                     u32 expected) const;
 
     /**
      * Parse a block header from the mapped archive at the given offset.

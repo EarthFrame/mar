@@ -172,7 +172,34 @@ pub fn xxhash3_256(data: &[u8]) -> [u8; 32] {
     xxhash3_256_from_u64(hasher.finalize())
 }
 
-pub const CRC32C_TABLE: [u32; 256] = [
+const CRC32C_POLY_REFLECTED: u32 = 0x82F63B78;
+
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+/// Standard CRC-32C (Castagnoli) lookup table generated at compile time.
+pub const CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
+/// Legacy (non-standard) CRC32C lookup table kept solely to read archives
+/// written by earlier versions of mar whose table had corrupted entries 129..=255.
+pub const CRC32C_LEGACY_TABLE: [u32; 256] = [
     0x00000000, 0xF26B8303, 0xE13B70F7, 0x1350F3F4, 0xC79A971F, 0x35F1141C, 0x26A1E7E8, 0xD4CA64EB,
     0x8AD958CF, 0x78B2DBCC, 0x6BE22838, 0x9989AB3B, 0x4D43CFD0, 0xBF284CD3, 0xAC78BF27, 0x5E133C24,
     0x105EC76F, 0xE235446C, 0xF165B798, 0x030E349B, 0xD7C45070, 0x25AFD373, 0x36FF2087, 0xC494A384,
@@ -207,12 +234,37 @@ pub const CRC32C_TABLE: [u32; 256] = [
     0x5A2A475F, 0xA841C45C, 0xBB1137A8, 0x497AB4AB, 0x9DB0D040, 0x6FDB5343, 0x7C8BA0B7, 0x8EE023B4,
 ];
 
-pub fn crc32c(data: &[u8]) -> u32 {
+fn crc32c_with_table(data: &[u8], table: &[u32; 256]) -> u32 {
     let mut crc = 0xFFFFFFFFu32;
     for &b in data {
-        crc = CRC32C_TABLE[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
+        crc = table[((crc ^ (b as u32)) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc ^ 0xFFFFFFFF
+}
+
+pub fn crc32c(data: &[u8]) -> u32 {
+    crc32c_with_table(data, &CRC32C_TABLE)
+}
+
+pub fn crc32c_legacy(data: &[u8]) -> u32 {
+    crc32c_with_table(data, &CRC32C_LEGACY_TABLE)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Crc32cMatch {
+    Standard,
+    Legacy,
+    Mismatch,
+}
+
+pub fn verify_crc32c(data: &[u8], expected: u32) -> Crc32cMatch {
+    if crc32c(data) == expected {
+        Crc32cMatch::Standard
+    } else if crc32c_legacy(data) == expected {
+        Crc32cMatch::Legacy
+    } else {
+        Crc32cMatch::Mismatch
+    }
 }
 
 pub fn blake3(data: &[u8]) -> [u8; 32] {
@@ -248,6 +300,9 @@ pub fn compute_fast_checksum(data: &[u8], checksum_type: ChecksumType) -> u32 {
 pub fn verify_fast_checksum(data: &[u8], checksum_type: ChecksumType, expected: u32) -> bool {
     if checksum_type == ChecksumType::None || expected == 0 {
         return true;
+    }
+    if checksum_type == ChecksumType::Crc32c {
+        return verify_crc32c(data, expected) != Crc32cMatch::Mismatch;
     }
     compute_fast_checksum(data, checksum_type) == expected
 }
@@ -455,5 +510,52 @@ impl Md5Hasher {
             out[i * 4..(i + 1) * 4].copy_from_slice(&s.to_le_bytes());
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_crc32c_standard_vectors() {
+        // Standard Castagnoli check value
+        assert_eq!(crc32c(b"123456789"), 0xE3069283);
+
+        // RFC 3720 Appendix B.4 test vectors
+        assert_eq!(crc32c(&[0u8; 32]), 0x8A9136AA);
+        assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8AB43);
+        let ascending: Vec<u8> = (0u8..32).collect();
+        assert_eq!(crc32c(&ascending), 0x46DD794E);
+        let descending: Vec<u8> = (0u8..32).rev().collect();
+        assert_eq!(crc32c(&descending), 0x113FDB5C);
+    }
+
+    #[test]
+    fn test_crc32c_table_linearity() {
+        for a in 0..256 {
+            for b in 0..256 {
+                assert_eq!(
+                    CRC32C_TABLE[a ^ b],
+                    CRC32C_TABLE[a] ^ CRC32C_TABLE[b],
+                    "table not linear at ({}, {})",
+                    a,
+                    b
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_crc32c_legacy_and_verify() {
+        let data = b"123456789";
+        assert_eq!(crc32c_legacy(data), 0xFB04C599);
+        assert_eq!(verify_crc32c(data, 0xE3069283), Crc32cMatch::Standard);
+        assert_eq!(verify_crc32c(data, 0xFB04C599), Crc32cMatch::Legacy);
+        assert_eq!(verify_crc32c(data, 0xDEADBEEF), Crc32cMatch::Mismatch);
+
+        assert!(verify_fast_checksum(data, ChecksumType::Crc32c, 0xE3069283));
+        assert!(verify_fast_checksum(data, ChecksumType::Crc32c, 0xFB04C599));
+        assert!(!verify_fast_checksum(data, ChecksumType::Crc32c, 0xDEADBEEF));
     }
 }

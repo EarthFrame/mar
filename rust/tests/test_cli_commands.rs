@@ -651,6 +651,148 @@ fn test_cli_validate_and_corrupt() {
 }
 
 #[test]
+fn test_cli_validate_crc32c_standard_and_legacy() {
+    let dir = temp_test_dir("validate_crc32c_legacy");
+    let src = dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let payload1 = b"CRC32C standard and legacy compatibility payload 123456789";
+    let payload2 = b"Second block payload to verify warning deduplication";
+    fs::write(src.join("a.bin"), payload1).unwrap();
+    fs::write(src.join("b.bin"), payload2).unwrap();
+
+    let mar_path = dir.join("archive.mar");
+    run_mar_success(&[
+        "create",
+        "-f",
+        "-c",
+        "none",
+        "--single-file",
+        mar_path.to_str().unwrap(),
+        src.to_str().unwrap(),
+        "--checksum",
+        "crc32c",
+    ]);
+
+    // 1. Standard archive: validate -v reports standard and emits no legacy warning
+    let std_out = run_mar_success(&["validate", "-v", mar_path.to_str().unwrap()]);
+    let std_stdout = String::from_utf8_lossy(&std_out.stdout);
+    let std_stderr = String::from_utf8_lossy(&std_out.stderr);
+    assert!(
+        std_stdout.contains("Header CRC32C: standard"),
+        "stdout: {}",
+        std_stdout
+    );
+    assert!(
+        std_stdout.contains("Block CRC32C checksums: 2 standard, 0 legacy"),
+        "stdout: {}",
+        std_stdout
+    );
+    assert!(!std_stderr.contains("legacy (non-standard) CRC32C"));
+
+    // 2. Patch header CRC and both block CRCs to legacy CRC32C values
+    let reader = mar_core::reader::MarReader::open(mar_path.to_str().unwrap()).unwrap();
+    let block_offsets: Vec<usize> = reader.block_offsets().iter().map(|&o| o as usize).collect();
+    assert_eq!(block_offsets.len(), 2);
+    drop(reader);
+
+    let orig_bytes = fs::read(&mar_path).unwrap();
+
+    // 2a. Corrupted header CRC (neither standard nor legacy) is rejected
+    let mut bad_hdr = orig_bytes.clone();
+    bad_hdr[44..48].copy_from_slice(&0xDEADBEEFu32.to_le_bytes());
+    let bad_hdr_path = dir.join("bad_header.mar");
+    fs::write(&bad_hdr_path, &bad_hdr).unwrap();
+    let bad_hdr_out = run_mar(&["validate", bad_hdr_path.to_str().unwrap()]);
+    assert!(!bad_hdr_out.status.success());
+
+    // 2b. Full legacy archive (legacy header + 2 legacy blocks)
+    let mut legacy_bytes = orig_bytes.clone();
+    let legacy_hdr_crc = mar_core::checksum::crc32c_legacy(&legacy_bytes[0..44]);
+    legacy_bytes[44..48].copy_from_slice(&legacy_hdr_crc.to_le_bytes());
+    for &boff in &block_offsets {
+        let stored_size =
+            u64::from_le_bytes(legacy_bytes[boff + 8..boff + 16].try_into().unwrap()) as usize;
+        let payload_start = boff + mar_core::format::BLOCK_HEADER_SIZE;
+        let legacy_blk_crc = mar_core::checksum::crc32c_legacy(
+            &legacy_bytes[payload_start..payload_start + stored_size],
+        );
+        legacy_bytes[boff + 20..boff + 24].copy_from_slice(&legacy_blk_crc.to_le_bytes());
+    }
+
+    let legacy_path = dir.join("legacy.mar");
+    fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+    // validate -v succeeds, reports legacy, and warns exactly once
+    let leg_out = run_mar_success(&["validate", "-v", legacy_path.to_str().unwrap()]);
+    let leg_stdout = String::from_utf8_lossy(&leg_out.stdout);
+    let leg_stderr = String::from_utf8_lossy(&leg_out.stderr);
+    assert!(
+        leg_stdout.contains("Header CRC32C: legacy"),
+        "stdout: {}",
+        leg_stdout
+    );
+    assert!(
+        leg_stdout.contains("Block CRC32C checksums: 0 standard, 2 legacy"),
+        "stdout: {}",
+        leg_stdout
+    );
+    assert_eq!(
+        leg_stderr
+            .matches("legacy (non-standard) CRC32C checksums; please remake this archive")
+            .count(),
+        1,
+        "expected exactly one warning, stderr: {}",
+        leg_stderr
+    );
+
+    // cat on legacy archive outputs exact file bytes on stdout and warns on stderr
+    let cat_out = run_mar_success(&["cat", legacy_path.to_str().unwrap(), "src/a.bin"]);
+    assert_eq!(cat_out.stdout, payload1);
+    let cat_stderr = String::from_utf8_lossy(&cat_out.stderr);
+    assert!(
+        cat_stderr.contains("legacy (non-standard) CRC32C checksums; please remake this archive"),
+        "stderr: {}",
+        cat_stderr
+    );
+
+    // 3. Standard header + 1 legacy block + 1 standard block still warns once
+    let mut mixed_bytes = orig_bytes.clone();
+    let boff0 = block_offsets[0];
+    let stored_size0 =
+        u64::from_le_bytes(mixed_bytes[boff0 + 8..boff0 + 16].try_into().unwrap()) as usize;
+    let payload_start0 = boff0 + mar_core::format::BLOCK_HEADER_SIZE;
+    let legacy_blk0 = mar_core::checksum::crc32c_legacy(
+        &mixed_bytes[payload_start0..payload_start0 + stored_size0],
+    );
+    mixed_bytes[boff0 + 20..boff0 + 24].copy_from_slice(&legacy_blk0.to_le_bytes());
+    let mixed_path = dir.join("mixed.mar");
+    fs::write(&mixed_path, &mixed_bytes).unwrap();
+
+    let mixed_out = run_mar_success(&["validate", "-v", mixed_path.to_str().unwrap()]);
+    let mixed_stdout = String::from_utf8_lossy(&mixed_out.stdout);
+    let mixed_stderr = String::from_utf8_lossy(&mixed_out.stderr);
+    assert!(mixed_stdout.contains("Header CRC32C: standard"));
+    assert!(mixed_stdout.contains("Block CRC32C checksums: 1 standard, 1 legacy"));
+    assert_eq!(
+        mixed_stderr
+            .matches("legacy (non-standard) CRC32C checksums; please remake this archive")
+            .count(),
+        1
+    );
+
+    // 4. Legacy header + corrupted block payload still fails with EXIT_INTEGRITY (65)
+    let mut corrupt_legacy = legacy_bytes.clone();
+    corrupt_legacy[block_offsets[0] + mar_core::format::BLOCK_HEADER_SIZE] ^= 0xFF;
+    let corrupt_legacy_path = dir.join("corrupt_legacy.mar");
+    fs::write(&corrupt_legacy_path, &corrupt_legacy).unwrap();
+    let corrupt_leg_out = run_mar(&["validate", corrupt_legacy_path.to_str().unwrap()]);
+    assert_eq!(corrupt_leg_out.status.code(), Some(65));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_cli_header_and_hash_commands() {
     let dir = temp_test_dir("header_hash");
     let src = dir.join("src");

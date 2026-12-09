@@ -2442,8 +2442,24 @@ fn cmd_validate(args: &[String]) -> i32 {
         }
     };
 
-    let valid = reader.validate_parallel(num_threads);
-    if valid {
+    let report = reader.validate_parallel_detailed(num_threads);
+    if get_options().verbose > 0 {
+        let header_crc_kind = match report.header_crc32c {
+            Some(Crc32cMatch::Standard) => "standard",
+            Some(Crc32cMatch::Legacy) => "legacy",
+            Some(Crc32cMatch::Mismatch) => "mismatch",
+            None => "none",
+        };
+        print_verbose(&format!("Header CRC32C: {}", header_crc_kind));
+        let total_crc_blocks = report.crc32c_blocks_standard + report.crc32c_blocks_legacy;
+        if total_crc_blocks > 0 {
+            print_verbose(&format!(
+                "Block CRC32C checksums: {} standard, {} legacy",
+                report.crc32c_blocks_standard, report.crc32c_blocks_legacy
+            ));
+        }
+    }
+    if report.valid {
         print_verbose("✓ Archive is valid");
         EXIT_OK
     } else {

@@ -12,8 +12,16 @@ use std::fs::File;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationReport {
+    pub valid: bool,
+    pub header_crc32c: Option<Crc32cMatch>,
+    pub crc32c_blocks_standard: usize,
+    pub crc32c_blocks_legacy: usize,
+}
 
 static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -44,6 +52,8 @@ pub struct MarReader {
     block_offsets: Vec<u64>,
     block_descs: Vec<BlockDesc>,
     block_cache: RwLock<HashMap<u64, Arc<Vec<u8>>>>,
+    header_crc32c_match: Option<Crc32cMatch>,
+    warned_legacy_crc: AtomicBool,
 }
 
 impl MarReader {
@@ -58,6 +68,11 @@ impl MarReader {
         }
 
         let header = FixedHeader::read(&mmap[..FIXED_HEADER_SIZE])?;
+        let header_crc32c_match = if header.header_crc32c != 0 {
+            Some(header.verify_crc32c())
+        } else {
+            None
+        };
 
         if header.meta_offset + header.meta_stored_size > mmap.len() as u64 {
             return Err("Meta container exceeds archive size".to_string());
@@ -316,7 +331,7 @@ impl MarReader {
 
         let reader_id = NEXT_READER_ID.fetch_add(1, Ordering::Relaxed);
 
-        Ok(Self {
+        let reader = Self {
             id: reader_id,
             path: path.to_string(),
             mmap,
@@ -333,7 +348,53 @@ impl MarReader {
             block_offsets,
             block_descs,
             block_cache: RwLock::new(HashMap::new()),
-        })
+            header_crc32c_match,
+            warned_legacy_crc: AtomicBool::new(false),
+        };
+
+        if reader.header_crc32c_match == Some(Crc32cMatch::Legacy) {
+            reader.warn_legacy_crc_once();
+        }
+
+        Ok(reader)
+    }
+
+    fn warn_legacy_crc_once(&self) {
+        if !self.warned_legacy_crc.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "mar: warning: archive '{}' uses legacy (non-standard) CRC32C checksums; please remake this archive with a current version of mar",
+                self.path
+            );
+        }
+    }
+
+    fn verify_block_checksum(
+        &self,
+        payload: &[u8],
+        checksum_type: ChecksumType,
+        expected: u32,
+    ) -> Result<Option<Crc32cMatch>, String> {
+        if checksum_type == ChecksumType::None || expected == 0 {
+            return Ok(None);
+        }
+        if checksum_type == ChecksumType::Crc32c {
+            match verify_crc32c(payload, expected) {
+                Crc32cMatch::Standard => Ok(Some(Crc32cMatch::Standard)),
+                Crc32cMatch::Legacy => {
+                    self.warn_legacy_crc_once();
+                    Ok(Some(Crc32cMatch::Legacy))
+                }
+                Crc32cMatch::Mismatch => Err("Block checksum mismatch".to_string()),
+            }
+        } else if verify_fast_checksum(payload, checksum_type, expected) {
+            Ok(None)
+        } else {
+            Err("Block checksum mismatch".to_string())
+        }
+    }
+
+    pub fn header_crc32c_match(&self) -> Option<Crc32cMatch> {
+        self.header_crc32c_match
     }
 
     /// Advises the OS kernel on memory access pattern for this archive.
@@ -509,11 +570,7 @@ impl MarReader {
 
         let payload = &self.mmap[payload_offset..payload_end];
 
-        if bh.fast_checksum_type != ChecksumType::None
-            && !verify_fast_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)
-        {
-            return Err("Block checksum mismatch".to_string());
-        }
+        self.verify_block_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)?;
 
         let decompressed = if bh.comp_algo == CompressionAlgo::None || bh.raw_size == 0 {
             payload.to_vec()
@@ -819,11 +876,7 @@ impl MarReader {
                     }
                     let payload = &self.mmap[payload_offset..payload_end];
 
-                    if bh.fast_checksum_type != ChecksumType::None
-                        && !verify_fast_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)
-                    {
-                        return Err("Block checksum mismatch".to_string());
-                    }
+                    self.verify_block_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)?;
 
                     if bh.comp_algo == CompressionAlgo::None || bh.raw_size == 0 {
                         use std::io::Write;
@@ -968,11 +1021,7 @@ impl MarReader {
                     }
                     let payload = &self.mmap[payload_offset..payload_end];
 
-                    if bh.fast_checksum_type != ChecksumType::None
-                        && !verify_fast_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)
-                    {
-                        return Err("Block checksum mismatch".to_string());
-                    }
+                    self.verify_block_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)?;
 
                     // Thread-local reusable decompression buffer
                     thread_local! {
@@ -1120,6 +1169,10 @@ impl MarReader {
     }
 
     pub fn validate_parallel(&self, num_threads: usize) -> bool {
+        self.validate_parallel_detailed(num_threads).valid
+    }
+
+    pub fn validate_parallel_detailed(&self, num_threads: usize) -> ValidationReport {
         // Prefetch archive memory asynchronously into RAM
         self.advise_access(AccessPattern::WillNeed);
         self.advise_access(AccessPattern::Sequential);
@@ -1141,10 +1194,20 @@ impl MarReader {
 
         let pool = match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
             Ok(p) => p,
-            Err(_) => return false,
+            Err(_) => {
+                return ValidationReport {
+                    valid: false,
+                    header_crc32c: self.header_crc32c_match,
+                    crc32c_blocks_standard: 0,
+                    crc32c_blocks_legacy: 0,
+                };
+            }
         };
 
-        pool.install(|| {
+        let crc32c_blocks_standard = AtomicUsize::new(0);
+        let crc32c_blocks_legacy = AtomicUsize::new(0);
+
+        let valid = pool.install(|| {
             self.block_offsets
                 .par_iter()
                 .enumerate()
@@ -1169,10 +1232,19 @@ impl MarReader {
                     }
                     let payload = &self.mmap[payload_offset..payload_end];
 
-                    if bh.fast_checksum_type != ChecksumType::None
-                        && !verify_fast_checksum(payload, bh.fast_checksum_type, bh.fast_checksum)
-                    {
-                        return false;
+                    match self.verify_block_checksum(
+                        payload,
+                        bh.fast_checksum_type,
+                        bh.fast_checksum,
+                    ) {
+                        Ok(Some(Crc32cMatch::Standard)) => {
+                            crc32c_blocks_standard.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(Some(Crc32cMatch::Legacy)) => {
+                            crc32c_blocks_legacy.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(_) => {}
+                        Err(_) => return false,
                     }
 
                     if bh.comp_algo != CompressionAlgo::None
@@ -1184,6 +1256,13 @@ impl MarReader {
 
                     true
                 })
-        })
+        });
+
+        ValidationReport {
+            valid,
+            header_crc32c: self.header_crc32c_match,
+            crc32c_blocks_standard: crc32c_blocks_standard.load(Ordering::Relaxed),
+            crc32c_blocks_legacy: crc32c_blocks_legacy.load(Ordering::Relaxed),
+        }
     }
 }

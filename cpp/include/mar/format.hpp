@@ -43,8 +43,11 @@ struct FixedHeader {
     // Validate header fields
     void validate() const;
 
-    // Compute CRC32C of bytes 0x00-0x2B
+    // Compute standard CRC32C of bytes 0x00-0x2B
     [[nodiscard]] u32 compute_crc32c() const;
+
+    // Compute legacy (non-standard) CRC32C of bytes 0x00-0x2B
+    [[nodiscard]] u32 compute_crc32c_legacy() const;
 
     // Get block alignment in bytes
     [[nodiscard]] u64 block_alignment() const noexcept { return 1ULL << header_align_log2; }

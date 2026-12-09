@@ -8,8 +8,9 @@
 
 namespace mar {
 
-// Forward declaration for CRC32C (implemented in checksum.cpp)
+// Forward declarations for CRC32C (implemented in checksum.cpp)
 extern "C" u32 mar_crc32c(const u8* data, size_t len);
+extern "C" u32 mar_crc32c_legacy(const u8* data, size_t len);
 
 // ============================================================================
 // FixedHeader
@@ -94,7 +95,9 @@ void FixedHeader::validate() const {
     }
 }
 
-u32 FixedHeader::compute_crc32c() const {
+namespace {
+
+std::vector<u8> serialize_header_crc_bytes(const FixedHeader& h) {
     std::vector<u8> buf;
     buf.reserve(44);
 
@@ -104,21 +107,32 @@ u32 FixedHeader::compute_crc32c() const {
         }
     };
 
-    push_le(magic_number);
-    buf.push_back(version_major);
-    buf.push_back(version_minor);
-    buf.push_back(version_patch);
-    buf.push_back(header_align_log2);
-    push_le(header_size_bytes);
-    push_le(meta_offset);
-    push_le(meta_stored_size);
-    push_le(meta_raw_size);
-    u8 meta_comp_byte = (meta_comp_algo == CompressionAlgo::Zstd) ? 1 : 0;
+    push_le(h.magic_number);
+    buf.push_back(h.version_major);
+    buf.push_back(h.version_minor);
+    buf.push_back(h.version_patch);
+    buf.push_back(h.header_align_log2);
+    push_le(h.header_size_bytes);
+    push_le(h.meta_offset);
+    push_le(h.meta_stored_size);
+    push_le(h.meta_raw_size);
+    u8 meta_comp_byte = (h.meta_comp_algo == CompressionAlgo::Zstd) ? 1 : 0;
     buf.push_back(meta_comp_byte);
-    buf.push_back(static_cast<u8>(index_type));
-    push_le(reserved0);
+    buf.push_back(static_cast<u8>(h.index_type));
+    push_le(h.reserved0);
+    return buf;
+}
 
+}  // anonymous namespace
+
+u32 FixedHeader::compute_crc32c() const {
+    auto buf = serialize_header_crc_bytes(*this);
     return mar_crc32c(buf.data(), buf.size());
+}
+
+u32 FixedHeader::compute_crc32c_legacy() const {
+    auto buf = serialize_header_crc_bytes(*this);
+    return mar_crc32c_legacy(buf.data(), buf.size());
 }
 
 // ============================================================================
