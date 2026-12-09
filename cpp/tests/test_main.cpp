@@ -242,8 +242,7 @@ TEST(crc32c_legacy_archive_compatibility) {
         std::vector<u8> mixed_bytes = orig_bytes;
         u64 boff = block_offsets[0];
         u64 stored_size = read_u64_le(mixed_bytes, boff + 8);
-        patch_u32_le(mixed_bytes, boff + 20,
-                     crc32c_legacy(mixed_bytes.data() + boff + BLOCK_HEADER_SIZE, stored_size));
+        patch_u32_le(mixed_bytes, boff + 20, crc32c_legacy(mixed_bytes.data() + boff + BLOCK_HEADER_SIZE, stored_size));
         fs::path mixed_path = temp_dir / "mixed.mar";
         std::ofstream out(mixed_path, std::ios::binary | std::ios::trunc);
         out.write(reinterpret_cast<const char*>(mixed_bytes.data()), mixed_bytes.size());
