@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.4
 # Unified multi-stage, multi-platform Dockerfile for mar (Rust engine)
 # Targets: linux/amd64, linux/arm64
 #
