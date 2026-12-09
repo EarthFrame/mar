@@ -15,9 +15,23 @@ namespace mar {
 // CRC32C - used for header checksum
 // ============================================================================
 
-// Compute CRC32C checksum
+// Compute standard CRC32C (Castagnoli) checksum
 u32 crc32c(const u8* data, size_t len);
 u32 crc32c(const std::vector<u8>& data);
+
+// Compute legacy (non-standard) CRC32C checksum for backward compatibility
+u32 crc32c_legacy(const u8* data, size_t len);
+u32 crc32c_legacy(const std::vector<u8>& data);
+
+enum class Crc32cMatch {
+    Standard,
+    Legacy,
+    Mismatch,
+};
+
+// Verify a CRC32C checksum against standard first, then legacy table
+Crc32cMatch verify_crc32c(const u8* data, size_t len, u32 expected);
+Crc32cMatch verify_crc32c(const std::vector<u8>& data, u32 expected);
 
 // ============================================================================
 // MD5 - legacy cryptographic hash

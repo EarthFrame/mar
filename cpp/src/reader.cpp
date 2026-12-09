@@ -119,7 +119,8 @@ std::vector<u8> get_section_data(const std::vector<u8>& meta_data, const Section
 
 }  // anonymous namespace
 
-MarReader::MarReader(const std::string& path) {
+MarReader::MarReader(const std::string& path)
+    : path_(path), warned_legacy_crc_(std::make_shared<std::atomic<bool>>(false)) {
     cache_token_ = g_cache_token_seed.fetch_add(1, std::memory_order_relaxed);
 
     if (!archive_map_.open(path.c_str())) {
@@ -138,10 +139,14 @@ MarReader::MarReader(const std::string& path) {
 
     header_.validate();
 
-    // Verify CRC if present
+    // Verify CRC if present (accept standard CRC32C or legacy table for backward compatibility)
     if (header_.header_crc32c != 0) {
-        u32 computed = header_.compute_crc32c();
-        if (computed != header_.header_crc32c) {
+        if (header_.compute_crc32c() == header_.header_crc32c) {
+            header_crc32c_match_ = Crc32cMatch::Standard;
+        } else if (header_.compute_crc32c_legacy() == header_.header_crc32c) {
+            header_crc32c_match_ = Crc32cMatch::Legacy;
+            warn_legacy_crc_once();
+        } else {
             throw ChecksumError("Header CRC32C mismatch");
         }
     }
@@ -423,12 +428,8 @@ BlockHeader MarReader::parse_block_header_at(u64 offset) const {
     const u8* payload_ptr = hdr_ptr + BLOCK_HEADER_SIZE;
 
     // Verify checksum if present
-    if (block_header.fast_checksum_type != ChecksumType::None) {
-        if (!verify_fast_checksum(payload_ptr, block_header.stored_size, block_header.fast_checksum_type,
-                                  block_header.fast_checksum)) {
-            throw ChecksumError("Block checksum mismatch");
-        }
-    }
+    (void)verify_block_checksum(payload_ptr, block_header.stored_size, block_header.fast_checksum_type,
+                                block_header.fast_checksum);
 
     // Decompress and cache
     auto decompressed =
@@ -438,6 +439,36 @@ BlockHeader MarReader::parse_block_header_at(u64 offset) const {
     cache.offset = offset;
     cache.data = std::move(decompressed);
     return cache.data;
+}
+
+void MarReader::warn_legacy_crc_once() const {
+    if (warned_legacy_crc_ && !warned_legacy_crc_->exchange(true, std::memory_order_relaxed)) {
+        std::cerr << "mar: warning: archive '" << path_
+                  << "' uses legacy (non-standard) CRC32C checksums; please remake this archive with a current "
+                     "version of mar"
+                  << std::endl;
+    }
+}
+
+std::optional<Crc32cMatch> MarReader::verify_block_checksum(const u8* payload, size_t len, ChecksumType type,
+                                                            u32 expected) const {
+    if (type == ChecksumType::None || expected == 0) {
+        return std::nullopt;
+    }
+    if (type == ChecksumType::Crc32c) {
+        Crc32cMatch m = verify_crc32c(payload, len, expected);
+        if (m == Crc32cMatch::Mismatch) {
+            throw ChecksumError("Block checksum mismatch");
+        }
+        if (m == Crc32cMatch::Legacy) {
+            warn_legacy_crc_once();
+        }
+        return m;
+    }
+    if (!verify_fast_checksum(payload, len, type, expected)) {
+        throw ChecksumError("Block checksum mismatch");
+    }
+    return std::nullopt;
 }
 
 [[gnu::hot]] std::vector<u8> MarReader::read_block_at(u64 offset) {
@@ -591,12 +622,8 @@ bool MarReader::extract_file_to_sink(size_t index, CompressionSink& sink) {
                 return false;
             }
 
-            if (block_header.fast_checksum_type != ChecksumType::None) {
-                if (!verify_fast_checksum(payload_ptr, block_header.stored_size, block_header.fast_checksum_type,
-                                          block_header.fast_checksum)) {
-                    throw ChecksumError("Block checksum mismatch");
-                }
-            }
+            (void)verify_block_checksum(payload_ptr, block_header.stored_size, block_header.fast_checksum_type,
+                                        block_header.fast_checksum);
 
             if (!sink.write(payload_ptr + span.offset_in_block, span.length)) {
                 return false;
@@ -1215,11 +1242,14 @@ bool MarReader::validate_parallel(size_t num_threads, bool verbose) {
     }
 
     std::atomic<bool> all_valid{true};
+    std::atomic<size_t> crc32c_blocks_standard{0};
+    std::atomic<size_t> crc32c_blocks_legacy{0};
     ThreadPool pool(num_threads);
     std::vector<std::future<void>> futures;
 
     for (size_t block_index = 0; block_index < block_offsets_.size(); ++block_index) {
-        futures.push_back(pool.enqueue([this, block_index, verbose, &all_valid, &redacted_blocks]() {
+        futures.push_back(pool.enqueue([this, block_index, verbose, &all_valid, &redacted_blocks,
+                                        &crc32c_blocks_standard, &crc32c_blocks_legacy]() {
             try {
                 u64 offset = block_offsets_[block_index];
                 BlockHeader block_header = parse_block_header_at(offset);
@@ -1234,10 +1264,13 @@ bool MarReader::validate_parallel(size_t num_threads, bool verbose) {
                     return;
                 }
 
-                if (block_header.fast_checksum_type != ChecksumType::None) {
-                    if (!verify_fast_checksum(payload_ptr, block_header.stored_size, block_header.fast_checksum_type,
-                                              block_header.fast_checksum)) {
-                        throw ChecksumError("Block checksum mismatch");
+                auto match = verify_block_checksum(payload_ptr, block_header.stored_size,
+                                                   block_header.fast_checksum_type, block_header.fast_checksum);
+                if (match.has_value()) {
+                    if (*match == Crc32cMatch::Standard) {
+                        crc32c_blocks_standard.fetch_add(1, std::memory_order_relaxed);
+                    } else if (*match == Crc32cMatch::Legacy) {
+                        crc32c_blocks_legacy.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
 
@@ -1263,6 +1296,21 @@ bool MarReader::validate_parallel(size_t num_threads, bool verbose) {
     }
 
     for (auto& f : futures) f.get();
+
+    if (verbose) {
+        const char* header_crc_kind = "none";
+        if (header_crc32c_match_.has_value()) {
+            header_crc_kind = (*header_crc32c_match_ == Crc32cMatch::Standard) ? "standard" : "legacy";
+        }
+        std::cout << "Header CRC32C: " << header_crc_kind << std::endl;
+        size_t std_blocks = crc32c_blocks_standard.load(std::memory_order_relaxed);
+        size_t leg_blocks = crc32c_blocks_legacy.load(std::memory_order_relaxed);
+        if (std_blocks + leg_blocks > 0) {
+            std::cout << "Block CRC32C checksums: " << std_blocks << " standard, " << leg_blocks << " legacy"
+                      << std::endl;
+        }
+    }
+
     return all_valid;
 }
 

@@ -88,11 +88,197 @@ TEST(padding_for) {
 // ============================================================================
 
 TEST(crc32c) {
-    std::vector<u8> data = {'h', 'e', 'l', 'l', 'o'};
-    u32 crc = crc32c(data);
-    ASSERT(crc != 0);
-    // Verify determinism
-    ASSERT_EQ(crc, crc32c(data));
+    // Standard Castagnoli check value
+    const std::vector<u8> check_input = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    ASSERT_EQ(crc32c(check_input), 0xE3069283U);
+    ASSERT_EQ(crc32c_legacy(check_input), 0xFB04C599U);
+
+    // RFC 3720 Appendix B.4 test vectors
+    std::vector<u8> zeros(32, 0x00);
+    ASSERT_EQ(crc32c(zeros), 0x8A9136AAU);
+    std::vector<u8> ones(32, 0xFF);
+    ASSERT_EQ(crc32c(ones), 0x62A8AB43U);
+    std::vector<u8> asc(32), desc(32);
+    for (u8 i = 0; i < 32; ++i) {
+        asc[i] = i;
+        desc[i] = static_cast<u8>(31 - i);
+    }
+    ASSERT_EQ(crc32c(asc), 0x46DD794EU);
+    ASSERT_EQ(crc32c(desc), 0x113FDB5CU);
+
+    // verify_crc32c distinguishes standard, legacy, and mismatch
+    ASSERT(verify_crc32c(check_input, 0xE3069283U) == Crc32cMatch::Standard);
+    ASSERT(verify_crc32c(check_input, 0xFB04C599U) == Crc32cMatch::Legacy);
+    ASSERT(verify_crc32c(check_input, 0xDEADBEEFU) == Crc32cMatch::Mismatch);
+
+    // verify_fast_checksum accepts both standard and legacy for Crc32c
+    ASSERT(verify_fast_checksum(check_input, ChecksumType::Crc32c, 0xE3069283U));
+    ASSERT(verify_fast_checksum(check_input, ChecksumType::Crc32c, 0xFB04C599U));
+    ASSERT(!verify_fast_checksum(check_input, ChecksumType::Crc32c, 0xDEADBEEFU));
+
+    // Streaming FastChecksumHasher with Crc32c produces standard CRC-32C
+    FastChecksumHasher hasher(ChecksumType::Crc32c);
+    hasher.update(check_input.data(), 4);
+    hasher.update(check_input.data() + 4, check_input.size() - 4);
+    ASSERT_EQ(hasher.finalize(), 0xE3069283U);
+}
+
+TEST(crc32c_legacy_archive_compatibility) {
+    fs::path temp_dir = fs::temp_directory_path() / "mar_test_crc32c_legacy";
+    fs::remove_all(temp_dir);
+    fs::create_directories(temp_dir);
+    fs::path archive_path = temp_dir / "legacy.mar";
+
+    std::string payload1 = "Legacy CRC32C archive compatibility test payload 123456789";
+    std::string payload2 = "Second block payload to verify warning is emitted only once";
+    {
+        WriteOptions opts;
+        opts.compression = CompressionAlgo::None;
+        opts.checksum = ChecksumType::Crc32c;
+        opts.multiblock = false;
+        MarWriter writer(archive_path.string(), opts);
+        writer.add_memory("hello1.txt", std::vector<u8>(payload1.begin(), payload1.end()));
+        writer.add_memory("hello2.txt", std::vector<u8>(payload2.begin(), payload2.end()));
+        writer.finish();
+    }
+
+    // Verify newly written archive uses standard CRC32C and emits no warning
+    std::vector<u64> block_offsets;
+    {
+        std::ostringstream captured_out, captured_err;
+        auto* old_cout = std::cout.rdbuf(captured_out.rdbuf());
+        auto* old_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+        MarReader reader(archive_path.string());
+        ASSERT(reader.header_crc32c_match().has_value());
+        ASSERT(*reader.header_crc32c_match() == Crc32cMatch::Standard);
+        ASSERT_EQ(reader.block_count(), 2U);
+        block_offsets = reader.block_offsets();
+        ASSERT(reader.validate_parallel(1, true));
+        std::cout.rdbuf(old_cout);
+        std::cerr.rdbuf(old_cerr);
+
+        ASSERT(captured_out.str().find("Header CRC32C: standard") != std::string::npos);
+        ASSERT(captured_out.str().find("Block CRC32C checksums: 2 standard, 0 legacy") != std::string::npos);
+        ASSERT(captured_err.str().find("legacy (non-standard) CRC32C") == std::string::npos);
+    }
+
+    // Read raw archive bytes
+    std::vector<u8> orig_bytes;
+    {
+        std::ifstream in(archive_path, std::ios::binary);
+        orig_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+
+    auto patch_u32_le = [](std::vector<u8>& buf, size_t off, u32 val) {
+        for (int i = 0; i < 4; ++i) {
+            buf[off + i] = static_cast<u8>((val >> (i * 8)) & 0xFF);
+        }
+    };
+    auto read_u64_le = [](const std::vector<u8>& buf, size_t off) -> u64 {
+        u64 v = 0;
+        for (int i = 0; i < 8; ++i) {
+            v |= static_cast<u64>(buf[off + i]) << (i * 8);
+        }
+        return v;
+    };
+
+    // 1. Corrupt header CRC (neither standard nor legacy) must fail to open
+    {
+        std::vector<u8> bad_hdr = orig_bytes;
+        patch_u32_le(bad_hdr, 44, 0xDEADBEEFU);
+        fs::path bad_hdr_path = temp_dir / "bad_header.mar";
+        std::ofstream out(bad_hdr_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bad_hdr.data()), bad_hdr.size());
+        out.close();
+
+        bool threw = false;
+        try {
+            MarReader reader(bad_hdr_path.string());
+        } catch (const ChecksumError&) {
+            threw = true;
+        }
+        ASSERT(threw);
+    }
+
+    // 2. Patch header CRC and both block CRCs to legacy values
+    std::vector<u8> legacy_bytes = orig_bytes;
+    patch_u32_le(legacy_bytes, 44, crc32c_legacy(legacy_bytes.data(), 44));
+    for (u64 boff : block_offsets) {
+        u64 stored_size = read_u64_le(legacy_bytes, boff + 8);
+        u32 leg_blk = crc32c_legacy(legacy_bytes.data() + boff + BLOCK_HEADER_SIZE, stored_size);
+        patch_u32_le(legacy_bytes, boff + 20, leg_blk);
+    }
+    {
+        std::ofstream out(archive_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(legacy_bytes.data()), legacy_bytes.size());
+    }
+
+    // Reader opens, validates verbosely, reads both files, and warns exactly once
+    {
+        std::ostringstream captured_out, captured_err;
+        auto* old_cout = std::cout.rdbuf(captured_out.rdbuf());
+        auto* old_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+        MarReader reader(archive_path.string());
+        ASSERT(reader.header_crc32c_match().has_value());
+        ASSERT(*reader.header_crc32c_match() == Crc32cMatch::Legacy);
+        ASSERT(reader.validate_parallel(1, true));
+        auto c1 = reader.read_file("hello1.txt");
+        auto c2 = reader.read_file("hello2.txt");
+        ASSERT_EQ(std::string(c1.begin(), c1.end()), payload1);
+        ASSERT_EQ(std::string(c2.begin(), c2.end()), payload2);
+        std::cout.rdbuf(old_cout);
+        std::cerr.rdbuf(old_cerr);
+
+        ASSERT(captured_out.str().find("Header CRC32C: legacy") != std::string::npos);
+        ASSERT(captured_out.str().find("Block CRC32C checksums: 0 standard, 2 legacy") != std::string::npos);
+        std::string err_str = captured_err.str();
+        size_t first_pos = err_str.find("legacy (non-standard) CRC32C checksums; please remake this archive");
+        ASSERT(first_pos != std::string::npos);
+        ASSERT(err_str.find("legacy (non-standard) CRC32C", first_pos + 1) == std::string::npos);
+    }
+
+    // 3. Standard header + legacy block still warns once when block is verified
+    {
+        std::vector<u8> mixed_bytes = orig_bytes;
+        u64 boff = block_offsets[0];
+        u64 stored_size = read_u64_le(mixed_bytes, boff + 8);
+        patch_u32_le(mixed_bytes, boff + 20, crc32c_legacy(mixed_bytes.data() + boff + BLOCK_HEADER_SIZE, stored_size));
+        fs::path mixed_path = temp_dir / "mixed.mar";
+        std::ofstream out(mixed_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(mixed_bytes.data()), mixed_bytes.size());
+        out.close();
+
+        std::ostringstream captured_out, captured_err;
+        auto* old_cout = std::cout.rdbuf(captured_out.rdbuf());
+        auto* old_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+        MarReader reader(mixed_path.string());
+        ASSERT(reader.validate_parallel(1, true));
+        std::cout.rdbuf(old_cout);
+        std::cerr.rdbuf(old_cerr);
+
+        ASSERT(captured_out.str().find("Header CRC32C: standard") != std::string::npos);
+        ASSERT(captured_out.str().find("Block CRC32C checksums: 1 standard, 1 legacy") != std::string::npos);
+        ASSERT(captured_err.str().find("legacy (non-standard) CRC32C checksums; please remake this archive") !=
+               std::string::npos);
+    }
+
+    // 4. Legacy header + corrupted block payload still fails validation
+    {
+        std::vector<u8> corrupt_legacy = legacy_bytes;
+        corrupt_legacy[block_offsets[0] + BLOCK_HEADER_SIZE] ^= 0xFF;
+        fs::path corrupt_path = temp_dir / "corrupt_legacy.mar";
+        std::ofstream out(corrupt_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(corrupt_legacy.data()), corrupt_legacy.size());
+        out.close();
+
+        std::ostringstream captured_err;
+        auto* old_cerr = std::cerr.rdbuf(captured_err.rdbuf());
+        MarReader reader(corrupt_path.string());
+        ASSERT(!reader.validate_parallel(1, false));
+        std::cerr.rdbuf(old_cerr);
+    }
+
+    fs::remove_all(temp_dir);
 }
 
 TEST(xxhash32) {

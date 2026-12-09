@@ -27,8 +27,26 @@ namespace mar {
 
 namespace {
 
-// CRC32C lookup table
-constexpr u32 crc32c_table[256] = {
+constexpr u32 CRC32C_POLY_REFLECTED = 0x82F63B78U;
+
+constexpr std::array<u32, 256> make_crc32c_table() {
+    std::array<u32, 256> table{};
+    for (u32 i = 0; i < 256; ++i) {
+        u32 crc = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ CRC32C_POLY_REFLECTED) : (crc >> 1);
+        }
+        table[i] = crc;
+    }
+    return table;
+}
+
+// Standard CRC-32C (Castagnoli) lookup table generated at compile time
+constexpr std::array<u32, 256> crc32c_table = make_crc32c_table();
+
+// Legacy (non-standard) CRC32C lookup table kept solely to read archives
+// written by earlier versions of mar whose table had corrupted entries 129..255.
+constexpr u32 crc32c_legacy_table[256] = {
     0x00000000, 0xF26B8303, 0xE13B70F7, 0x1350F3F4, 0xC79A971F, 0x35F1141C, 0x26A1E7E8, 0xD4CA64EB, 0x8AD958CF,
     0x78B2DBCC, 0x6BE22838, 0x9989AB3B, 0x4D43CFD0, 0xBF284CD3, 0xAC78BF27, 0x5E133C24, 0x105EC76F, 0xE235446C,
     0xF165B798, 0x030E349B, 0xD7C45070, 0x25AFD373, 0x36FF2087, 0xC494A384, 0x9A879FA0, 0x68EC1CA3, 0x7BBCEF57,
@@ -59,18 +77,44 @@ constexpr u32 crc32c_table[256] = {
     0xC3A3EC64, 0x1769888F, 0xE5020B8C, 0xF652F878, 0x04397B7B, 0x5A2A475F, 0xA841C45C, 0xBB1137A8, 0x497AB4AB,
     0x9DB0D040, 0x6FDB5343, 0x7C8BA0B7, 0x8EE023B4};
 
-}  // anonymous namespace
-
-u32 crc32c(const u8* data, size_t len) {
+u32 crc32c_with_table(const u8* data, size_t len, const u32* table) {
     u32 crc = 0xFFFFFFFF;
     for (size_t i = 0; i < len; ++i) {
-        crc = crc32c_table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+        crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFF;
 }
 
+}  // anonymous namespace
+
+u32 crc32c(const u8* data, size_t len) {
+    return crc32c_with_table(data, len, crc32c_table.data());
+}
+
 u32 crc32c(const std::vector<u8>& data) {
     return crc32c(data.data(), data.size());
+}
+
+u32 crc32c_legacy(const u8* data, size_t len) {
+    return crc32c_with_table(data, len, crc32c_legacy_table);
+}
+
+u32 crc32c_legacy(const std::vector<u8>& data) {
+    return crc32c_legacy(data.data(), data.size());
+}
+
+Crc32cMatch verify_crc32c(const u8* data, size_t len, u32 expected) {
+    if (crc32c(data, len) == expected) {
+        return Crc32cMatch::Standard;
+    }
+    if (crc32c_legacy(data, len) == expected) {
+        return Crc32cMatch::Legacy;
+    }
+    return Crc32cMatch::Mismatch;
+}
+
+Crc32cMatch verify_crc32c(const std::vector<u8>& data, u32 expected) {
+    return verify_crc32c(data.data(), data.size(), expected);
 }
 
 u32 crc32c_update(u32 crc, const u8* data, size_t len) {
@@ -83,6 +127,10 @@ u32 crc32c_update(u32 crc, const u8* data, size_t len) {
 // C linkage for format.cpp
 extern "C" u32 mar_crc32c(const u8* data, size_t len) {
     return crc32c(data, len);
+}
+
+extern "C" u32 mar_crc32c_legacy(const u8* data, size_t len) {
+    return crc32c_legacy(data, len);
 }
 
 // ============================================================================
@@ -905,6 +953,9 @@ u32 FastChecksumHasher::finalize() {
 bool verify_fast_checksum(const u8* data, size_t len, ChecksumType type, u32 expected) {
     if (type == ChecksumType::None || expected == 0) {
         return true;
+    }
+    if (type == ChecksumType::Crc32c) {
+        return verify_crc32c(data, len, expected) != Crc32cMatch::Mismatch;
     }
     return compute_fast_checksum(data, len, type) == expected;
 }

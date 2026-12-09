@@ -227,7 +227,7 @@ impl FixedHeader {
         1u64 << self.header_align_log2
     }
 
-    pub fn compute_crc32c(&self) -> u32 {
+    fn header_crc_bytes(&self) -> [u8; 44] {
         let mut buf = [0u8; 44];
         buf[0..4].copy_from_slice(&self.magic_number.to_le_bytes());
         buf[4] = self.version_major;
@@ -245,7 +245,19 @@ impl FixedHeader {
         };
         buf[41] = self.index_type as u8;
         buf[42..44].copy_from_slice(&self.reserved0.to_le_bytes());
-        crate::checksum::crc32c(&buf)
+        buf
+    }
+
+    pub fn compute_crc32c(&self) -> u32 {
+        crate::checksum::crc32c(&self.header_crc_bytes())
+    }
+
+    pub fn compute_crc32c_legacy(&self) -> u32 {
+        crate::checksum::crc32c_legacy(&self.header_crc_bytes())
+    }
+
+    pub fn verify_crc32c(&self) -> crate::checksum::Crc32cMatch {
+        crate::checksum::verify_crc32c(&self.header_crc_bytes(), self.header_crc32c)
     }
 
     pub fn read(data: &[u8]) -> Result<Self, String> {
@@ -283,11 +295,10 @@ impl FixedHeader {
             header_crc32c: u32::from_le_bytes(data[44..48].try_into().unwrap()),
         };
 
-        if header.header_crc32c != 0 {
-            let computed = header.compute_crc32c();
-            if computed != header.header_crc32c {
-                return Err("Header CRC32C mismatch".to_string());
-            }
+        if header.header_crc32c != 0
+            && header.verify_crc32c() == crate::checksum::Crc32cMatch::Mismatch
+        {
+            return Err("Header CRC32C mismatch".to_string());
         }
 
         Ok(header)
