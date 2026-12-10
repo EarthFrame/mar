@@ -4,7 +4,7 @@ Cargo.lock
 .git
 .github
 build/
-dist/
+!dist/
 *.mar
 *.mai
 *.tar

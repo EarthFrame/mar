@@ -11,7 +11,7 @@ ARG BASE_IMAGE=debian:bookworm-slim
 # =============================================================================
 # Stage 1: Build mar binary from source using cargo + musl
 # =============================================================================
-FROM --platform=$TARGETPLATFORM rust:${RUST_VERSION} AS builder
+FROM rust:${RUST_VERSION} AS builder
 
 RUN apk add --no-cache musl-dev gcc make g++
 
@@ -55,7 +55,7 @@ RUN ARCH="${TARGETARCH}"; \
 # =============================================================================
 # Common runtime base: Debian-based runtime with procps (for Nextflow/task runners)
 # =============================================================================
-FROM --platform=$TARGETPLATFORM ${BASE_IMAGE} AS runner-base
+FROM ${BASE_IMAGE} AS runner-base
 
 ARG VERSION=0.3.1
 
