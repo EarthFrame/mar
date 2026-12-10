@@ -1,8 +1,8 @@
 class Mar < Formula
   desc "Universal Data Container and high-performance archival utility"
   homepage "https://github.com/earthframe/mar"
-  url "https://github.com/earthframe/mar/archive/refs/tags/v0.3.1.tar.gz"
-  sha256 "412afa091c1a0b79dc186ee32b82667a0baf97c926de7e9756179d3aa1639e79"
+  url "https://github.com/earthframe/mar/archive/refs/tags/v0.3.2.tar.gz"
+  sha256 "8931f0cb6d6b1d2ef4db2578d298d3effc43b29087b26c3db4254bb2ecb987ac"
   license "Apache-2.0"
   head "https://github.com/earthframe/mar.git", branch: "main"
 
